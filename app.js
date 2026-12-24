@@ -22,6 +22,7 @@
     searchTrades: "",
     searchOpen: "",
     folderHandle: null,
+    savedFolderHandle: null,
     lastView: null,
     isDemo: false
   };
@@ -133,6 +134,41 @@
     el.textContent = msg;
     document.getElementById("toastContainer").appendChild(el);
     setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity 0.25s"; setTimeout(() => el.remove(), 260); }, 3600);
+  }
+
+  /* ---------------- Dropdown Helpers ---------------- */
+  function setDropdownOpen(dropId, btnId, open) {
+    const dd = document.getElementById(dropId);
+    const btn = document.getElementById(btnId);
+    if (!dd || !btn) return;
+    dd.classList.toggle("open", open);
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  function closeDropdowns() {
+    setDropdownOpen("clientDropdown", "clientDropdownBtn", false);
+    setDropdownOpen("importDropdown", "importDropdownBtn", false);
+  }
+
+  function toggleImportDropdown(force) {
+    const dd = document.getElementById("importDropdown");
+    const next = typeof force === "boolean" ? force : !dd.classList.contains("open");
+    setDropdownOpen("clientDropdown", "clientDropdownBtn", false);
+    setDropdownOpen("importDropdown", "importDropdownBtn", next);
+  }
+
+  function updateReconnectUI(handle) {
+    state.savedFolderHandle = handle || null;
+    const btn = document.getElementById("reconnectFolderBtn");
+    const lbl = document.getElementById("reconnectFolderLabel");
+    if (!btn || !lbl) return;
+    if (handle && "showDirectoryPicker" in window) {
+      lbl.textContent = `Reconnect "${handle.name}"`;
+      btn.hidden = false;
+    } else {
+      lbl.textContent = "Reconnect last folder";
+      btn.hidden = true;
+    }
   }
 
   /* ---------------- Universal Client JSON Helpers ---------------- */
@@ -460,6 +496,8 @@
     }
     state.folderHandle = handle;
     await idbSet("folderHandle", handle);
+    updateReconnectUI(handle);
+
     openModal("importModal");
     const progress = document.getElementById("importProgress");
     progress.hidden = false;
@@ -489,7 +527,7 @@
 
   async function handleScanFolderClick() {
     if (!("showDirectoryPicker" in window)) {
-      toast("Folder scan requires Chrome or Edge on desktop. Use 'Upload Files' instead.", "info");
+      toast("Folder scan requires Chrome or Edge on desktop. Use 'Upload XLS / CSV / JSON' instead.", "info");
       return;
     }
     try {
@@ -537,6 +575,24 @@
     if (sheetFiles.length) {
       await processParsedBatch(sheetFiles.map((file) => ({ file, parentDir: null })), false);
     }
+  }
+
+  async function resetBrowserCache() {
+    if (!confirm("Clear cached browser data? Your local Excel/CSV and _data/*.json files will NOT be deleted.")) return;
+    state.registry = {};
+    state.clients = {};
+    state.selectedClients.clear();
+    state.folderHandle = null;
+    state.isDemo = false;
+    await idbSet("registry", {});
+    await idbSet("clients", {});
+    await idbSet("selectedClients", []);
+    await idbSet("folderHandle", null);
+    updateReconnectUI(null);
+    closeDropdowns();
+    closeModal("importModal");
+    renderAll();
+    toast("Browser cache cleared.", "info");
   }
 
   /* ---------------- Demo Data (Synthetic) ---------------- */
@@ -1079,11 +1135,13 @@
     const hasClients = Object.keys(state.clients).length > 0;
     document.getElementById("welcomeView").hidden = hasClients;
     document.getElementById("dashboardView").hidden = !hasClients;
-    document.getElementById("clientDropdown").style.visibility = hasClients ? "visible" : "hidden";
-    document.getElementById("fySelect").style.visibility = hasClients ? "visible" : "hidden";
+    document.getElementById("clientDropdown").hidden = !hasClients;
+    document.getElementById("fySelect").hidden = !hasClients;
 
     if (!hasClients) {
       document.body.classList.remove("zen-mode");
+      document.getElementById("openBadge").classList.remove("show");
+      document.getElementById("unmatchedBadge").classList.remove("show");
       return;
     }
 
@@ -1179,11 +1237,15 @@
   function toggleZen(force) {
     if (!Object.keys(state.clients).length) return;
     const next = typeof force === "boolean" ? force : !document.body.classList.contains("zen-mode");
+    closeDropdowns();
     document.body.classList.toggle("zen-mode", next);
     if (next) setTab("overview");
   }
 
-  function openModal(id) { document.getElementById(id).hidden = false; }
+  function openModal(id) {
+    closeDropdowns();
+    document.getElementById(id).hidden = false;
+  }
   function closeModal(id) { document.getElementById(id).hidden = true; }
 
   function bindEvents() {
@@ -1192,13 +1254,23 @@
     document.getElementById("brandBtn").addEventListener("click", () => setTab("overview"));
     document.getElementById("viewAllTradesBtn").addEventListener("click", () => setTab("trades"));
 
-    // Client Dropdown
-    const dd = document.getElementById("clientDropdown");
+    // Client Dropdown (mutually exclusive with Import Dropdown)
+    const clientDd = document.getElementById("clientDropdown");
+    const importDd = document.getElementById("importDropdown");
     document.getElementById("clientDropdownBtn").addEventListener("click", (e) => {
       e.stopPropagation();
-      dd.classList.toggle("open");
+      const willOpen = !clientDd.classList.contains("open");
+      setDropdownOpen("importDropdown", "importDropdownBtn", false);
+      setDropdownOpen("clientDropdown", "clientDropdownBtn", willOpen);
     });
-    document.addEventListener("click", (e) => { if (!dd.contains(e.target)) dd.classList.remove("open"); });
+    document.getElementById("importDropdownBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleImportDropdown();
+    });
+    document.addEventListener("click", (e) => {
+      if (!clientDd.contains(e.target) && !importDd.contains(e.target)) closeDropdowns();
+    });
+
     document.getElementById("selectAllClientsBtn").addEventListener("click", () => {
       Object.keys(state.clients).forEach((id) => state.selectedClients.add(id));
       saveCache(); renderAll();
@@ -1237,19 +1309,39 @@
     document.getElementById("zenBtn").addEventListener("click", () => toggleZen(true));
     document.getElementById("zenExitBtn").addEventListener("click", () => toggleZen(false));
 
-    // Import modal & actions
-    document.getElementById("openImportBtn").addEventListener("click", () => openModal("importModal"));
+    // Import Submenu Actions
+    document.getElementById("emptyOpenImportBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleImportDropdown(true);
+    });
+    document.getElementById("menuScanFolderBtn").addEventListener("click", () => {
+      closeDropdowns();
+      handleScanFolderClick();
+    });
+    document.getElementById("reconnectFolderBtn").addEventListener("click", () => {
+      closeDropdowns();
+      if (state.savedFolderHandle) scanFolderWithHandle(state.savedFolderHandle);
+    });
+    document.getElementById("menuUploadBtn").addEventListener("click", () => {
+      closeDropdowns();
+      document.getElementById("fileInput").click();
+    });
+    document.getElementById("menuDropzoneBtn").addEventListener("click", () => openModal("importModal"));
+    document.getElementById("loadDemoBtn").addEventListener("click", () => {
+      closeDropdowns();
+      loadDemoData();
+    });
+    document.getElementById("menuResetDataBtn").addEventListener("click", resetBrowserCache);
+
+    // Import Modal Actions
     document.getElementById("importsAddBtn").addEventListener("click", () => openModal("importModal"));
     document.getElementById("closeImportModalBtn").addEventListener("click", () => closeModal("importModal"));
     document.getElementById("importModal").addEventListener("click", (e) => {
       if (e.target.id === "importModal") closeModal("importModal");
     });
-
-    document.getElementById("welcomeScanBtn").addEventListener("click", handleScanFolderClick);
     document.getElementById("modalScanFolderBtn").addEventListener("click", handleScanFolderClick);
-    document.getElementById("welcomeUploadBtn").addEventListener("click", () => { openModal("importModal"); document.getElementById("fileInput").click(); });
     document.getElementById("modalPickFilesBtn").addEventListener("click", () => document.getElementById("fileInput").click());
-    document.getElementById("loadDemoBtn").addEventListener("click", loadDemoData);
+    document.getElementById("resetDataBtn").addEventListener("click", resetBrowserCache);
 
     const dropzone = document.getElementById("dropzone");
     const fileInput = document.getElementById("fileInput");
@@ -1280,16 +1372,6 @@
       downloadText("clients.json", JSON.stringify(state.registry, null, 2), "application/json");
     });
     document.getElementById("exportCsvBtn").addEventListener("click", exportCurrentTradesCSV);
-
-    document.getElementById("resetDataBtn").addEventListener("click", async () => {
-      if (!confirm("Clear cached browser data? Your local Excel/CSV and _data/*.json files will NOT be deleted.")) return;
-      state.registry = {}; state.clients = {}; state.selectedClients.clear();
-      state.folderHandle = null; state.isDemo = false;
-      await idbSet("registry", {}); await idbSet("clients", {}); await idbSet("selectedClients", []);
-      closeModal("importModal");
-      renderAll();
-      toast("Browser cache cleared.", "info");
-    });
 
     // Trades segmentation & search
     document.querySelectorAll(".seg-btn").forEach((b) => {
@@ -1325,11 +1407,13 @@
       if (k === "z") toggleZen();
       else if (k === "p") togglePrivacy();
       else if (k === "t") toggleTheme();
-      else if (k === "u") openModal("importModal");
-      else if (k === "escape") {
+      else if (k === "u") {
+        if (document.body.classList.contains("zen-mode")) openModal("importModal");
+        else toggleImportDropdown();
+      } else if (k === "escape") {
         if (!document.getElementById("importModal").hidden) closeModal("importModal");
+        else if (clientDd.classList.contains("open") || importDd.classList.contains("open")) closeDropdowns();
         else if (document.body.classList.contains("zen-mode")) toggleZen(false);
-        dd.classList.remove("open");
       }
     });
   }
@@ -1357,14 +1441,7 @@
       state.selectedClients = new Set(Object.keys(state.clients));
     }
 
-    if (savedHandle && "showDirectoryPicker" in window) {
-      const btn = document.getElementById("reconnectFolderBtn");
-      const sep = document.getElementById("reconnectSep");
-      btn.hidden = false; sep.hidden = false;
-      btn.textContent = `↻ Reconnect "${savedHandle.name}"`;
-      btn.onclick = () => scanFolderWithHandle(savedHandle);
-    }
-
+    updateReconnectUI(savedHandle);
     renderAll();
   }
 
